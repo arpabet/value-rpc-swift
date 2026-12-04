@@ -77,9 +77,12 @@ do {
         #endif
     }
     print("READY")
-    fflush(stdout)
+    // nil flushes every stream, stdout among them: glibc's `stdout` is a
+    // mutable global, which the Swift 6 language mode does not let code read.
+    fflush(nil)
 } catch {
-    fputs("conformance server: \(error)\n", stderr)
+    let message = Array("conformance server: \(error)\n".utf8)
+    _ = message.withUnsafeBytes { write(2, $0.baseAddress, $0.count) }
     exit(1)
 }
 

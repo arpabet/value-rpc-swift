@@ -40,7 +40,9 @@ struct Bench {
     static func report(_ shape: String, _ start: UInt64, _ n: Int) {
         let ns = Double(now() - start) / Double(max(1, n))
         print("BENCH \(shape) \(Int(ns.rounded()))")
-        fflush(stdout)
+        // nil flushes every stream, stdout among them: glibc's `stdout` is a
+        // mutable global, which the Swift 6 language mode does not let code read.
+        fflush(nil)
     }
 
     static func main() async throws {

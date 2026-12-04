@@ -4,8 +4,8 @@
 
 #if canImport(Network)
 import Foundation
-import Network
-import Security
+@preconcurrency import Network
+@preconcurrency import Security
 
 // Network.framework: the dialer and the listener of `tls://` and `wss://`,
 // the dialer of plain TCP on iOS, tvOS, watchOS and visionOS (where a BSD

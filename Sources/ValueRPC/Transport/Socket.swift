@@ -27,8 +27,14 @@ public struct SocketError: Error, Sendable, CustomStringConvertible {
 }
 
 enum Sys {
-    #if canImport(Glibc) || canImport(Musl)
+    #if canImport(Glibc)
+    // Glibc's socket types are an enum, its protocols and flags anonymous
+    // enums (Int); musl's are plain macros (Int32).
     static let stream = Int32(SOCK_STREAM.rawValue)
+    static let tcp = Int32(IPPROTO_TCP)
+    static let noSignal = Int32(MSG_NOSIGNAL)
+    #elseif canImport(Musl)
+    static let stream = SOCK_STREAM
     static let tcp = Int32(IPPROTO_TCP)
     static let noSignal = Int32(MSG_NOSIGNAL)
     #else
@@ -159,8 +165,10 @@ enum Sys {
         let hasPid = getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0
         return PeerCredentials(uid: uid, gid: gid, pid: hasPid ? pid : nil)
         #else
-        var cred = ucred()
-        var length = socklen_t(MemoryLayout<ucred>.size)
+        // `struct ucred`: pid, uid and gid, 32 bits each. Glibc declares it
+        // only under _GNU_SOURCE, so Swift does not see it.
+        var cred: (pid: Int32, uid: UInt32, gid: UInt32) = (0, 0, 0)
+        var length = socklen_t(MemoryLayout<(Int32, UInt32, UInt32)>.size)
         guard getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) == 0 else {
             return nil
         }
@@ -623,13 +631,15 @@ final class SocketListener: @unchecked Sendable {
                     s.suspend()
                     suspended = true
                     lock.unlock()
+                    // The source is taken again under the lock rather than
+                    // captured: Dispatch's sources are not Sendable on Linux.
                     queue.asyncAfter(deadline: .now() + backoff) { [weak self] in
                         guard let self else {
                             return
                         }
                         self.lock.withLock {
                             // close() resumes it itself, to cancel it.
-                            if !self.closed && self.suspended {
+                            if !self.closed && self.suspended, let s = self.source {
                                 self.suspended = false
                                 s.resume()
                             }
@@ -788,7 +798,10 @@ enum Resolver {
             return fd
         }
         let e = errno
-        guard e == EINPROGRESS || e == EINTR || e == EAGAIN else {
+        // EAGAIN fails the dial, as in Go: Linux returns it for a Unix socket
+        // whose listener's backlog is full, and the socket stays unconnected
+        // (yet writable, and with no error, to a wait).
+        guard e == EINPROGRESS || e == EINTR else {
             Sys.closeFD(fd)
             throw TransportError("\(what): connect: \(Sys.errorText(e))")
         }

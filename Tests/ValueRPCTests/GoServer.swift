@@ -8,7 +8,9 @@ import XCTest
 /// The Go conformance server (`conformance/server`, value-rpc v1.7.2), built
 /// and started once per test run. Its standard input is a pipe; it exits when
 /// the test process does. Tests that need it skip when Go is not installed.
-/// `VRPC_GO_SERVER` may name a binary built beforehand.
+/// `VRPC_GO_SERVER` may name a binary built beforehand. The Go programs are
+/// built with `-buildvcs=false`: a checkout that git refuses to read, as in a
+/// CI container where it belongs to another user, fails Go's VCS stamping.
 final class GoServer: @unchecked Sendable {
     static let shared: Result<GoServer, Error> = Result { try GoServer() }
 
@@ -44,8 +46,7 @@ final class GoServer: @unchecked Sendable {
         if let given = ProcessInfo.processInfo.environment["VRPC_GO_SERVER"] {
             binary = given
         } else {
-            binary = NSTemporaryDirectory() + "vrpc-go-conformance-server-\(getpid())"
-            try GoServer.run(["go", "build", "-o", binary, "./server"], in: GoServer.conformanceDirectory)
+            binary = try GoServer.build("server")
         }
         process = Process()
         process.executableURL = URL(fileURLWithPath: binary)
@@ -74,6 +75,15 @@ final class GoServer: @unchecked Sendable {
         }
     }
 
+    /// Builds the Go program of `conformance/<package>` into the temporary
+    /// directory, from where it is deleted when the test process exits.
+    static func build(_ package: String) throws -> String {
+        let binary = NSTemporaryDirectory() + "vrpc-go-conformance-\(package)-\(getpid())"
+        BuiltPrograms.removeAtExit(binary)
+        try run(["go", "build", "-buildvcs=false", "-o", binary, "./" + package], in: conformanceDirectory)
+        return binary
+    }
+
     static func run(_ arguments: [String], in directory: URL) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -83,6 +93,36 @@ final class GoServer: @unchecked Sendable {
         p.waitUntilExit()
         if p.terminationStatus != 0 {
             throw TestError("\(arguments.joined(separator: " ")) failed: \(p.terminationStatus)")
+        }
+    }
+}
+
+/// The Go programs a test run built (13 MB each), deleted when it exits,
+/// where before they piled up in the temporary directory run after run. A
+/// program still running then is not disturbed: it was unlinked, not stopped.
+private enum BuiltPrograms {
+    private static let lock = NSLock()
+    private static var paths: [String] = []
+    private static let registered: Void = {
+        atexit {
+            BuiltPrograms.removeAll()
+        }
+    }()
+
+    static func removeAtExit(_ path: String) {
+        _ = registered
+        lock.lock()
+        paths.append(path)
+        lock.unlock()
+    }
+
+    static func removeAll() {
+        lock.lock()
+        let all = paths
+        paths = []
+        lock.unlock()
+        for path in all {
+            unlink(path)
         }
     }
 }

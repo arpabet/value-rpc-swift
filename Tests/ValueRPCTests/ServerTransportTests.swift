@@ -247,7 +247,7 @@ final class ServerTransportTests: XCTestCase {
         XCTAssertThrowsError(try VRPCListener.single(socket: loose)) { error in
             XCTAssertTrue("\(error)".contains("not connected"), "\(error)")
         }
-        #if canImport(Glibc) || canImport(Musl)
+        #if canImport(Glibc)
         let datagram = socket(AF_INET, Int32(SOCK_DGRAM.rawValue), 0)
         #else
         let datagram = socket(AF_INET, SOCK_DGRAM, 0)

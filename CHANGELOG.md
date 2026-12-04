@@ -7,9 +7,42 @@ in one version.
 
 ## Unreleased
 
-What is to be 0.1.0, the first release: vRPC for Swift, wire-compatible with
-value-rpc v1.7.2 (Go), value-rpc-java and `@arpabet/vrpc`. It depends on
-value-swift 0.1.1 (`ArpabetValue`) and nothing else.
+Fixes for 0.1.0, which does not build on Linux.
+
+### Fixed
+
+- **The Linux build.** The peer credentials of a Unix socket are read
+  without `struct ucred`, which glibc declares only under `_GNU_SOURCE`. The
+  accept loop's back-off no longer captures a Dispatch source, which is not
+  `Sendable` on Linux. The constants of the socket calls take the types glibc
+  and musl each give them. The conformance server and `vrpc-bench` no longer
+  read glibc's `stdout` and `stderr`, mutable globals that the Swift 6
+  language mode refuses.
+- **A dial that `connect(2)` answers with EAGAIN fails, as in Go.** Linux
+  gives that answer for a Unix socket whose listener's backlog is full. The
+  dial used to wait instead, and then returned a socket that never connected.
+
+### Changed
+
+- The imports of Network and Security are `@preconcurrency`. This is a
+  precaution for the SDKs of Xcode 16 before 16.4, which were not tried:
+  their types may lack the `Sendable` annotations that the Swift 6 language
+  mode checks. With Xcode 16.4 and Xcode 26 the build needs none of it.
+
+### Tests
+
+- The Go programs of the interop tests are built with `-buildvcs=false`.
+  Go's VCS stamping fails the build in a checkout that git refuses to read,
+  as a CI container's can be (it belongs to another user), and the interop
+  suites then skip. The programs are deleted when the test run exits; they
+  used to pile up in the temporary directory.
+
+## 0.1.0 - 2026-12-04
+
+The first release: vRPC for Swift, wire-compatible with value-rpc v1.7.2
+(Go), value-rpc-java and `@arpabet/vrpc`. It depends on value-swift 0.1.1
+(`ArpabetValue`) and nothing else. It does not build on Linux: see the fixes
+above.
 
 ### Added
 
@@ -64,4 +97,5 @@ value-swift 0.1.1 (`ArpabetValue`) and nothing else.
   client, server, stream or sink left alive after a close.
 - Benchmarks next to Go's: every shape within 1.32× of Go on one machine.
 - Builds for macOS, iOS, tvOS, watchOS and visionOS; the tests run on macOS.
-  Linux is to be confirmed by the first run of the CI workflow.
+  Linux was left to the first run of the CI workflow, which found that it
+  does not build.

@@ -4,7 +4,7 @@
 
 #if canImport(Security)
 import Foundation
-import Security
+@preconcurrency import Security
 #endif
 
 /// TLS for `tls://` and `wss://` addresses: the parts of Go's `*tls.Config` a

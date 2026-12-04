@@ -19,7 +19,7 @@ phases of §7; the progress table below is kept up to date as they land.
 | 4 Server and the reverse direction | done | Go client driver → Swift server, every scenario; Go's behavioural tests ported; Go's log levels for closes and failures; `metadataExtractor` (Go's `WithMetadataExtractor`) |
 | 5 TLS and WebSocket | done | WebSocket client and server, both codecs; `tls://`, mutual TLS and `wss://` on Network.framework (Apple). Swift client → Go `tls`/`wss` (both codecs), Go driver → Swift `tls` and mutual TLS, Swift ↔ Swift; the value-rpc-js suite 38/38 against the Swift server |
 | 6 Resilience | done | `ValueRPCResilience`: `retry`, `circuitBreaker`, `timeout`, `fallback`, `bulkhead`, `rateLimit` with Go's defaults and failure texts; Go's 14 tests (12 tests, 2 examples) one for one, 13 of the port's own, 4 against the Go server. A call's own timeout bounds connecting too; timeouts that are no numbers no longer trap (S12) |
-| 7 Hardening, performance, release | in progress | benchmarks next to Go's (§5.8: every shape within 1.32× of Go, the Swift receive paths as fast as Go's or faster); the fast envelope reader (§5.8 item 3) and batched wake-ups (item 6); fuzzing (`FuzzTests`, §8 layer 5) and stress and leak checks (`StressTests`), which found a race on reconnects, fixed (S13); the Network.framework TCP dialer (S6); builds for iOS, tvOS, watchOS and visionOS (§5.1); a CI workflow for macOS and Linux; README, CHANGELOG and the README's examples as a program (`vrpc-example`). 381 tests pass on macOS. The Swift client passes its interop suites against the Java conformance server too (§8 layer 4). To do: a first CI run, which also confirms Linux (it cannot be built here: no Docker, no Linux Swift SDK); the Java client against the Swift server (no Java client driver yet); a soak; tag 0.1.0 |
+| 7 Hardening, performance, release | in progress | benchmarks next to Go's (§5.8: every shape within 1.32× of Go, the Swift receive paths as fast as Go's or faster); the fast envelope reader (§5.8 item 3) and batched wake-ups (item 6); fuzzing (`FuzzTests`, §8 layer 5) and stress and leak checks (`StressTests`), which found a race on reconnects, fixed (S13); the Network.framework TCP dialer (S6); builds for iOS, tvOS, watchOS and visionOS (§5.1); a CI workflow for macOS and Linux; README, CHANGELOG and the README's examples as a program (`vrpc-example`). 381 tests pass on macOS. The Swift client passes its interop suites against the Java conformance server too (§8 layer 4). 0.1.0 is tagged. Its CI run failed on Linux at the build, and the fixes are in (CHANGELOG, Unreleased): Linux now cross-compiles here with Swift 6.0.3 and 6.2.4 (§5.1). To do: a CI run that builds and tests Linux; the Java client against the Swift server (no Java client driver yet); a soak |
 
 ---
 
@@ -113,8 +113,15 @@ The port is done when all four hold:
   build for iOS (device and simulator) and tvOS with Xcode 26.2, and
   cross-compile with SwiftPM for watchOS (`arm64_32`) and visionOS, which
   the manifest does not name (so its minimum is SwiftPM's); the tests run on
-  macOS, and Linux is left to the CI workflow, there being no Docker or
-  Linux Swift SDK where the port was written. Nothing in the
+  macOS. There is no Docker or Linux machine where the port was written, so
+  Linux is cross-compiled there, with swift.org's toolchains and their
+  static Linux SDK (musl): every target, the tests against a stand-in for
+  XCTest, which that SDK lacks. What musl cannot show is left to the CI
+  workflow (glibc, Swift 6.0 and 6.2): glibc's socket constants are enums
+  where musl's are macros, glibc hides `struct ucred` without `_GNU_SOURCE`,
+  and its `stdout` is a mutable global, which the Swift 6 mode refuses (0.1.0
+  stumbled on the first two and would have on the third). The tests run on
+  Linux only there. Nothing in the
   core API needs a newer OS: deadlines and timeouts are `TimeInterval`
   (seconds, as Foundation's APIs) rather than `Duration` (macOS 13+), the lock
   is `os_unfair_lock` / `pthread_mutex_t` rather than `Mutex` (macOS 15+).

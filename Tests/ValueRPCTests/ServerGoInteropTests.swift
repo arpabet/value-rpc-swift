@@ -31,9 +31,7 @@ class ServerGoInteropTests: XCTestCase {
         if let given = ProcessInfo.processInfo.environment["VRPC_GO_CLIENT"] {
             return given
         }
-        let binary = NSTemporaryDirectory() + "vrpc-go-conformance-client-\(getpid())"
-        try GoServer.run(["go", "build", "-o", binary, "./client"], in: GoServer.conformanceDirectory)
-        return binary
+        return try GoServer.build("client")
     }
 
     func driver() throws -> String {
