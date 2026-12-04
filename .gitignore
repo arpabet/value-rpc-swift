@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+/Packages
+*.xcodeproj
+xcuserdata/
+DerivedData/
+.DS_Store
+
+# conformance tooling: local workspace and compiled binaries
+conformance/go.work
+conformance/go.work.sum
+conformance/golden/golden
+conformance/server/server
+conformance/client/client

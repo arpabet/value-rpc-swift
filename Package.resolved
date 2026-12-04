@@ -1,0 +1,15 @@
+{
+  "originHash" : "0301e24bfedcef7e55690f844516a2e1358e836e4290d1d94f860ca44762686b",
+  "pins" : [
+    {
+      "identity" : "value-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/arpabet/value-swift.git",
+      "state" : {
+        "revision" : "11d0bec4cd578ad8a617f56e5b3b25b9cd157bfd",
+        "version" : "0.1.1"
+      }
+    }
+  ],
+  "version" : 3
+}

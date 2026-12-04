@@ -1,0 +1,62 @@
+# Copyright (c) 2026 Karagatan LLC.
+# SPDX-License-Identifier: BUSL-1.1
+#
+# Builds and tests the package on macOS and Linux. With Go installed, the
+# tests build the Go conformance programs (conformance/) and run the interop
+# suites against them; the TLS tests need openssl (macOS only).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: conformance/go.mod
+          cache-dependency-path: conformance/go.sum
+      - name: Toolchain
+        run: swift --version && go version && openssl version
+      - name: Build
+        run: swift build --build-tests
+      - name: Test
+        run: swift test
+      - name: Release build
+        run: swift build -c release
+
+  linux:
+    name: Linux (Swift ${{ matrix.swift }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        swift: ["6.0", "6.2"]
+    container:
+      image: swift:${{ matrix.swift }}-jammy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: conformance/go.mod
+          cache-dependency-path: conformance/go.sum
+      - name: Toolchain
+        run: swift --version && go version
+      - name: Build
+        run: swift build --build-tests
+      - name: Test
+        run: swift test
+      - name: Release build
+        run: swift build -c release
