@@ -84,22 +84,20 @@ enum Sys {
         #endif
     }
 
-    /// "host:port" of a socket address ("[v6]:port" for IPv6), or the path of a Unix one.
+    /// "host:port" of a socket address as Go's net package writes it
+    /// (`hostPort`), or the path of a Unix one.
     static func describe(_ storage: UnsafePointer<sockaddr>, _ length: socklen_t) -> String {
         switch Int32(storage.pointee.sa_family) {
         case AF_INET:
             return storage.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
-                var addr = sin.pointee.sin_addr
-                var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                inet_ntop(AF_INET, &addr, &text, socklen_t(text.count))
-                return Sys.text(text) + ":" + String(UInt16(bigEndian: sin.pointee.sin_port))
+                hostPort(ip: withUnsafeBytes(of: sin.pointee.sin_addr) { Array($0) }, zone: "",
+                         port: UInt16(bigEndian: sin.pointee.sin_port))
             }
         case AF_INET6:
             return storage.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
-                var addr = sin6.pointee.sin6_addr
-                var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-                inet_ntop(AF_INET6, &addr, &text, socklen_t(text.count))
-                return "[" + Sys.text(text) + "]:" + String(UInt16(bigEndian: sin6.pointee.sin6_port))
+                hostPort(ip: withUnsafeBytes(of: sin6.pointee.sin6_addr) { Array($0) },
+                         zone: zoneName(sin6.pointee.sin6_scope_id),
+                         port: UInt16(bigEndian: sin6.pointee.sin6_port))
             }
         case AF_UNIX:
             return storage.withMemoryRebound(to: sockaddr_un.self, capacity: 1) { sun in
@@ -114,7 +112,72 @@ enum Sys {
         }
     }
 
-    /// The text of a NUL-terminated C buffer.
+    /// "host:port" as Go's `net.TCPAddr` writes it, for an IPv4 (4 bytes) or
+    /// IPv6 (16 bytes) address and the zone of a scoped one: `127.0.0.1:80`,
+    /// `[2001:db8::1]:80`, `[fe80::1%en0]:80`. An IPv4 address mapped into
+    /// IPv6, as a dual-stack socket sees an IPv4 peer, is written as IPv4.
+    static func hostPort(ip: [UInt8], zone: String, port: UInt16) -> String {
+        let host = ipText(ip)
+        return VRPCAddress.joinHostPort(zone.isEmpty ? host : host + "%" + zone, port)
+    }
+
+    /// An IP address as Go's `net.IP` writes it: IPv4, and IPv4 mapped into
+    /// IPv6 (`::ffff:a.b.c.d`), dotted; other IPv6 as RFC 5952 has it, in
+    /// lowercase hex with the first longest run of two or more zero groups as
+    /// "::", and no dotted tail (which inet_ntop(3) gives `::a.b.c.d`).
+    static func ipText(_ ip: [UInt8]) -> String {
+        if ip.count == 16 && ip[..<10].allSatisfy({ $0 == 0 }) && ip[10] == 0xff && ip[11] == 0xff {
+            return ipText(Array(ip[12...]))
+        }
+        if ip.count == 4 {
+            return "\(ip[0]).\(ip[1]).\(ip[2]).\(ip[3])"
+        }
+        guard ip.count == 16 else {
+            return ""
+        }
+        let groups = (0..<8).map { UInt16(ip[2 * $0]) << 8 | UInt16(ip[2 * $0 + 1]) }
+        // The zeros "::" stands for: the first longest run of two groups or
+        // more (start 8 while there is none).
+        var zeros = (start: 8, count: 1)
+        var i = 0
+        while i < 8 {
+            var j = i
+            while j < 8 && groups[j] == 0 {
+                j += 1
+            }
+            if j - i > zeros.count {
+                zeros = (i, j - i)
+            }
+            i = j + 1
+        }
+        var text = ""
+        i = 0
+        while i < 8 {
+            if i == zeros.start {
+                text += "::"
+                i += zeros.count
+                if i == 8 {
+                    break
+                }
+            } else if i > 0 {
+                text += ":"
+            }
+            text += String(groups[i], radix: 16)
+            i += 1
+        }
+        return text
+    }
+
+    /// The zone of a scoped IPv6 address as Go names it: its interface's
+    /// name, or the index when no interface has it; none for scope 0.
+    static func zoneName(_ scope: UInt32) -> String {
+        guard scope != 0 else {
+            return ""
+        }
+        var name = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+        return if_indextoname(scope, &name) != nil ? text(name) : String(scope)
+    }
+
     /// The text of an errno as Go writes it: "connection refused".
     static func errorText(_ code: Int32) -> String {
         guard let p = strerror(code) else {
@@ -127,6 +190,7 @@ enum Sys {
         return t
     }
 
+    /// The text of a NUL-terminated C buffer.
     static func text(_ buffer: [CChar]) -> String {
         let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
         return String(decoding: bytes, as: UTF8.self)
@@ -546,6 +610,11 @@ final class SocketListener: @unchecked Sendable {
                 continue
             }
             Sys.setOption(fd, SOL_SOCKET, SO_REUSEADDR, 1)
+            if a.family == AF_INET6 {
+                // IPv4 too, on the wildcard address, whatever the system's
+                // default: Go's net package sets it so.
+                Sys.setOption(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, 0)
+            }
             let ok = a.withSockaddr { sa, len in bind(fd, sa, len) == 0 && listen(fd, 4096) == 0 }
             if !ok {
                 lastError = SocketError("listen \(host):\(port)")

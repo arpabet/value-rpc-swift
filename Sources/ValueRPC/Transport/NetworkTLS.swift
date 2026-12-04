@@ -631,7 +631,8 @@ enum NetworkTLS {
         }
     }
 
-    /// `host:port` of an endpoint (`[v6]:port`).
+    /// `host:port` of an endpoint as Go's net package writes it
+    /// (`Sys.hostPort`), with an IPv6 address's interface as its zone.
     static func describe(_ endpoint: NWEndpoint?) -> String {
         guard let endpoint else {
             return ""
@@ -639,18 +640,16 @@ enum NetworkTLS {
         guard case .hostPort(let host, let port) = endpoint else {
             return "\(endpoint)"
         }
-        let h: String
         switch host {
         case .ipv4(let a):
-            h = "\(a)"
+            return Sys.hostPort(ip: Array(a.rawValue), zone: "", port: port.rawValue)
         case .ipv6(let a):
-            h = "[\(a)]"
+            return Sys.hostPort(ip: Array(a.rawValue), zone: a.interface?.name ?? "", port: port.rawValue)
         case .name(let n, _):
-            h = n
+            return VRPCAddress.joinHostPort(n, port.rawValue)
         @unknown default:
-            h = "\(host)"
+            return VRPCAddress.joinHostPort("\(host)", port.rawValue)
         }
-        return h + ":" + String(port.rawValue)
     }
 
     /// A Network.framework error as the sockets word theirs ("read:

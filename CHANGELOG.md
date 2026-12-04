@@ -7,7 +7,8 @@ in one version.
 
 ## Unreleased
 
-Fixes for 0.1.0, which does not build on Linux.
+Fixes for 0.1.0, which does not build on Linux and writes some peer addresses
+otherwise than Go.
 
 ### Fixed
 
@@ -21,6 +22,14 @@ Fixes for 0.1.0, which does not build on Linux.
 - **A dial that `connect(2)` answers with EAGAIN fails, as in Go.** Linux
   gives that answer for a Unix socket whose listener's backlog is full. The
   dial used to wait instead, and then returned a socket that never connected.
+- **Peer addresses are written as Go writes them.** A server listening on all
+  interfaces showed an IPv4 peer as `[::ffff:127.0.0.1]:52592`, the address
+  its dual-stack socket sees, to the connect authorizer, the handlers
+  (`RequestContext.connection`) and the logs, where Go shows
+  `127.0.0.1:52592`. A link-local IPv6 peer now has its zone
+  (`[fe80::1%en0]:52592`), and no IPv6 address has the dotted tail that
+  `inet_ntop(3)` gives `::a.b.c.d`. The dual-stack socket takes IPv4
+  whatever the system's default, with `IPV6_V6ONLY` off as Go sets it.
 
 ### Changed
 

@@ -372,6 +372,145 @@ final class ServerTransportTests: XCTestCase {
             // refused, as expected
         }
     }
+
+    // MARK: - addresses
+
+    /// A server listening on all interfaces has one dual-stack socket, which
+    /// sees an IPv4 peer as `::ffff:127.0.0.1`: the connect authorizer and the
+    /// handlers are shown `127.0.0.1:52592`, as Go shows them. An IPv6 peer
+    /// stays IPv6.
+    func testAllInterfacesShowsPeersAsGoDoes() async throws {
+        let authorized = Box<String?>(nil)
+        let server = makeServer()
+        server.setConnectAuthorizer { info in
+            authorized.set(info.remoteAddress)
+        }
+        try server.addFunction("where", args: .void, result: .string) { ctx, _ in
+            .string(StringValue(ctx.connection.remoteAddress))
+        }
+        let bound = try server.listen(.tcp(host: "", port: 0))
+        guard case .tcp(_, let port) = try VRPCAddress(parsing: bound) else {
+            return XCTFail("listen returned \(bound)")
+        }
+
+        let v4 = try await client(.tcp(host: "127.0.0.1", port: port)).call("where").string ?? ""
+        XCTAssertTrue(v4.hasPrefix("127.0.0.1:") && UInt16(v4.dropFirst(10)) != nil, v4)
+        let observed = await ServerSessionTests.eventually(within: 3) { authorized.get == v4 }
+        XCTAssertTrue(observed, "the connect authorizer saw \(authorized.get ?? "nothing"), the handler \(v4)")
+
+        // No IPv6 at all (the listener then is IPv4) or none on the loopback,
+        // as in some containers: nothing more to see.
+        guard bound.hasPrefix("[::]:") && Self.ipv6LoopbackWorks() else {
+            return
+        }
+        let v6 = try await client(.tcp(host: "::1", port: port)).call("where").string ?? ""
+        XCTAssertTrue(v6.hasPrefix("[::1]:") && UInt16(v6.dropFirst(6)) != nil, v6)
+    }
+
+    /// Addresses as Go's net package writes them. The expected texts are
+    /// Go's own (`net.TCPAddr.String`, Go 1.25): IPv4 mapped into IPv6 is
+    /// IPv4; IPv6 is RFC 5952, with no dotted tail, unlike inet_ntop(3) for
+    /// `::1.2.3.4`; a zone follows "%".
+    func testAddressTextAsGoWritesIt() {
+        let cases: [(ip: String, zone: String, port: UInt16, go: String)] = [
+            ("127.0.0.1", "", 52592, "127.0.0.1:52592"),
+            ("0.0.0.0", "", 0, "0.0.0.0:0"),
+            ("255.255.255.255", "", 65535, "255.255.255.255:65535"),
+            ("::ffff:127.0.0.1", "", 52592, "127.0.0.1:52592"),
+            ("::ffff:10.1.255.0", "", 80, "10.1.255.0:80"),
+            ("::ffff:0.0.0.0", "", 1, "0.0.0.0:1"),
+            ("::", "", 8080, "[::]:8080"),
+            ("::1", "", 443, "[::1]:443"),
+            ("2001:db8::1", "", 9000, "[2001:db8::1]:9000"),
+            ("2001:db8:0:1:1:1:1:1", "", 9000, "[2001:db8:0:1:1:1:1:1]:9000"),
+            ("1:0:0:1:0:0:0:1", "", 1, "[1:0:0:1::1]:1"),
+            ("1:0:0:2:0:0:3:4", "", 1, "[1::2:0:0:3:4]:1"),
+            ("1::", "", 1, "[1::]:1"),
+            ("::ffff", "", 1, "[::ffff]:1"),
+            ("::1.2.3.4", "", 1, "[::102:304]:1"),
+            ("::ffff:0:1.2.3.4", "", 1, "[::ffff:0:102:304]:1"),
+            ("64:ff9b::192.0.2.33", "", 1, "[64:ff9b::c000:221]:1"),
+            ("FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF", "", 1, "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:1"),
+            ("fe80::1", "lo0", 52592, "[fe80::1%lo0]:52592"),
+            ("fe80::abcd:ef01:2345:6789", "4000000", 7, "[fe80::abcd:ef01:2345:6789%4000000]:7"),
+        ]
+        for c in cases {
+            XCTAssertEqual(Sys.hostPort(ip: Self.ipBytes(c.ip), zone: c.zone, port: c.port), c.go, c.ip)
+        }
+    }
+
+    /// The socket addresses the kernel gives, written: a dual-stack socket's
+    /// IPv4 peer is IPv4; a link-local peer's scope is its interface's name,
+    /// or the index when no interface has it.
+    func testSocketAddressText() {
+        #if canImport(Darwin)
+        let loopback = "lo0"
+        #else
+        let loopback = "lo"
+        #endif
+        let index = if_nametoindex(loopback)
+        XCTAssertNotEqual(index, 0, "no interface \(loopback)")
+        XCTAssertEqual(Self.describe(ipv4: "127.0.0.1", port: 52592), "127.0.0.1:52592")
+        XCTAssertEqual(Self.describe(ipv6: "::ffff:127.0.0.1", port: 52592), "127.0.0.1:52592")
+        XCTAssertEqual(Self.describe(ipv6: "::1", port: 443), "[::1]:443")
+        XCTAssertEqual(Self.describe(ipv6: "fe80::1", port: 52592, scope: index), "[fe80::1%\(loopback)]:52592")
+        XCTAssertEqual(Self.describe(ipv6: "fe80::1", port: 7, scope: 4_000_000), "[fe80::1%4000000]:7")
+    }
+
+    /// The 4 or 16 bytes of an IP address's text.
+    static func ipBytes(_ text: String) -> [UInt8] {
+        var v6 = [UInt8](repeating: 0, count: 16)
+        if inet_pton(AF_INET6, text, &v6) == 1 {
+            return v6
+        }
+        var v4 = [UInt8](repeating: 0, count: 4)
+        XCTAssertEqual(inet_pton(AF_INET, text, &v4), 1, "not an IP address: \(text)")
+        return v4
+    }
+
+    static func describe(ipv4: String, port: UInt16) -> String {
+        var sin = sockaddr_in()
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = port.bigEndian
+        XCTAssertEqual(inet_pton(AF_INET, ipv4, &sin.sin_addr), 1, ipv4)
+        return withUnsafePointer(to: &sin) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Sys.describe($0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+    }
+
+    static func describe(ipv6: String, port: UInt16, scope: UInt32 = 0) -> String {
+        var sin6 = sockaddr_in6()
+        sin6.sin6_family = sa_family_t(AF_INET6)
+        sin6.sin6_port = port.bigEndian
+        sin6.sin6_scope_id = scope
+        XCTAssertEqual(inet_pton(AF_INET6, ipv6, &sin6.sin6_addr), 1, ipv6)
+        return withUnsafePointer(to: &sin6) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Sys.describe($0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+    }
+
+    /// Whether `::1` can be bound here: a container may have no IPv6.
+    static func ipv6LoopbackWorks() -> Bool {
+        let fd = socket(AF_INET6, Sys.stream, 0)
+        guard fd >= 0 else {
+            return false
+        }
+        defer { Sys.closeFD(fd) }
+        var sin6 = sockaddr_in6()
+        sin6.sin6_family = sa_family_t(AF_INET6)
+        guard inet_pton(AF_INET6, "::1", &sin6.sin6_addr) == 1 else {
+            return false
+        }
+        return withUnsafePointer(to: &sin6) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                socketBind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
+            }
+        }
+    }
 }
 
 /// `bind(2)`: inside an `XCTestCase` the bare name is NSObject's method.
