@@ -59,15 +59,31 @@ public struct VRPCTLS: Sendable {
     /// TLS 1.2 unless raised, as Go's default.
     public var minimumVersion: Version
 
+    /// A check of one's own of the peer's certificate, during the handshake:
+    /// called with the chain the peer showed (DER, its own certificate
+    /// first, then those the system chained it with) once the verification
+    /// above has passed — or in its place, with `insecureSkipVerify`: a
+    /// pinned key, say, for a peer whose certificate no authority signed and
+    /// which carries no name. The handshake fails when it returns false. A
+    /// server calls it for a client's certificate, when it requires one.
+    /// Go's `VerifyPeerCertificate`.
+    ///
+    ///     // The server is whoever holds the key with this pin, and nobody else.
+    ///     options.tls = VRPCTLS(insecureSkipVerify: true,
+    ///                           verifyPeerCertificate: { chain in chain.first.map(pin) == expected })
+    public var verifyPeerCertificate: (@Sendable ([[UInt8]]) -> Bool)?
+
     public init(trustedRoots: [[UInt8]] = [], identity: VRPCIdentity? = nil, serverName: String? = nil,
                 clientAuthentication: ClientAuthentication = .none, insecureSkipVerify: Bool = false,
-                minimumVersion: Version = .v1_2) {
+                minimumVersion: Version = .v1_2,
+                verifyPeerCertificate: (@Sendable ([[UInt8]]) -> Bool)? = nil) {
         self.trustedRoots = trustedRoots
         self.identity = identity
         self.serverName = serverName
         self.clientAuthentication = clientAuthentication
         self.insecureSkipVerify = insecureSkipVerify
         self.minimumVersion = minimumVersion
+        self.verifyPeerCertificate = verifyPeerCertificate
     }
 }
 

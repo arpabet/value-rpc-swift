@@ -10,6 +10,20 @@ in one version.
 Fixes for 0.1.0, which does not build on Linux and writes some peer addresses
 otherwise than Go.
 
+### Added
+
+- **`VRPCTLS.verifyPeerCertificate`**, Go's `VerifyPeerCertificate`: a check
+  of one's own of the peer's certificate during the TLS handshake. It is
+  called with the chain the peer showed (DER, its own certificate first) once
+  the system's verification has passed, or in its place with
+  `insecureSkipVerify`, and the handshake fails when it returns false. This is
+  how a client talks to a server it knows by its key alone, one whose
+  certificate no authority signed and which names no host: before it the
+  choice was the system's verification, which refuses such a certificate, or
+  none at all. A server calls it for a client's certificate, when it requires
+  one. A refusal reads `tls: failed to verify certificate: refused by
+  verifyPeerCertificate` in the dial's error.
+
 ### Fixed
 
 - **The Linux build.** The peer credentials of a Unix socket are read

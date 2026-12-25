@@ -11,8 +11,9 @@ import XCTest
 
 /// Certificates for the tests, made with openssl once per run: an authority,
 /// an intermediate of it that signed the server's certificate (127.0.0.1 and
-/// localhost), a client's certificate, and a client's of an authority nobody
-/// trusts. `VRPC_OPENSSL` may name the openssl to use. The tests skip without
+/// localhost), a client's certificate, a client's of an authority nobody
+/// trusts, and a server's that nobody signed and that carries no name.
+/// `VRPC_OPENSSL` may name the openssl to use. The tests skip without
 /// one, and before macOS 15 (PKCS #12 import without the keychain).
 final class TestPKI: @unchecked Sendable {
     static let password = "vrpc"
@@ -39,6 +40,9 @@ final class TestPKI: @unchecked Sendable {
     let client: VRPCIdentity
     /// "vrpc-stranger", by an authority of its own.
     let stranger: VRPCIdentity
+    /// "vrpc-bare": signed by itself, for no host name and no address — a
+    /// server known by its key alone.
+    let bare: VRPCIdentity
 
     func path(_ file: String) -> String {
         directory.appendingPathComponent(file).path
@@ -66,6 +70,7 @@ final class TestPKI: @unchecked Sendable {
             "server.ext": "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\n"
                 + "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
             "client.ext": "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n",
+            "bare.ext": "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n",
         ]
         for (name, text) in extensions {
             try text.write(to: dir.appendingPathComponent(name), atomically: true, encoding: .utf8)
@@ -111,12 +116,14 @@ final class TestPKI: @unchecked Sendable {
         try certificate("client", "vrpc-test-client", by: "root", "client.ext", 4)
         try certificate("stranger-ca", "vrpc-stranger-ca", by: nil, "ca.ext", 5)
         try certificate("stranger", "vrpc-stranger", by: "stranger-ca", "client.ext", 6)
+        try certificate("bare", "vrpc-bare", by: nil, "bare.ext", 7)
         try run(["x509", "-in", "root.pem", "-outform", "DER", "-out", "root.der"])
         directory = dir
         rootDER = Array(try Data(contentsOf: dir.appendingPathComponent("root.der")))
         server = try identity("server", with: ["-certfile", "intermediate.pem"])
         client = try identity("client")
         stranger = try identity("stranger")
+        bare = try identity("bare")
     }
 
     static func openssl() throws -> String {
@@ -317,6 +324,141 @@ final class TLSTests: XCTestCase {
             XCTAssertTrue(failure.contains(": tls handshake: tls: "), failure)
         }
         XCTAssertEqual(seen.value.count, 1, "the authorizer sees only verified clients")
+    }
+
+    /// A server known by its key: nobody signed its certificate and it names
+    /// no host, so the system's verification has nothing to say for it. The
+    /// client skips that and holds the certificate to its own check.
+    func testVerifyPeerCertificatePinsAKey() async throws {
+        let pki = try TestPKI.get()
+        let pinned = try pki.der("bare.pem")
+        let (_, address) = try serve { $0.tls = VRPCTLS(identity: pki.bare) }
+        let hostPort = address.dropFirst("tls://".count)
+        // Without a check of one's own it is not a server to talk to.
+        try await expectFailure(address, contains: "dial tls \(hostPort): tls: failed to verify certificate: ") { _ in }
+
+        for scheme in ["tls", "wss"] {
+            let (_, address) = try serve(scheme == "tls" ? "tls://127.0.0.1:0" : "wss://127.0.0.1:0/rpc") {
+                $0.tls = VRPCTLS(identity: pki.bare)
+            }
+            let hostPort = address.dropFirst(scheme.count + 3).split(separator: "/")[0]
+            let shown = IntegrationBox<[[[UInt8]]]>([])
+            let c = try client(address) { o in
+                o.tls = VRPCTLS(insecureSkipVerify: true, verifyPeerCertificate: { chain in
+                    shown.update { $0.append(chain) }
+                    return chain.first == pinned
+                })
+            }
+            if scheme == "tls" {
+                try await exercise(c)
+            } else {
+                let res = try await c.call("echo", "pinned")
+                XCTAssertEqual(res, "pinned")
+            }
+            c.close()
+            XCTAssertEqual(shown.value.count, 1, "asked once a handshake")
+            XCTAssertEqual(shown.value.first?.first, pinned, "the chain begins with the server's own certificate")
+
+            // Another key under the same address is not that server.
+            let asked = IntegrationBox(0)
+            try await expectFailure(address, contains: "\(hostPort): tls: failed to verify certificate: refused by verifyPeerCertificate") { o in
+                o.dialTimeout = 3
+                o.tls = VRPCTLS(insecureSkipVerify: true, verifyPeerCertificate: { chain in
+                    asked.update { $0 += 1 }
+                    return chain.first == pki.rootDER
+                })
+            }
+            XCTAssertGreaterThanOrEqual(asked.value, 1)
+        }
+        // …and the refusal is said as one.
+        try await expectFailure(address, contains: "dial tls \(hostPort): tls: failed to verify certificate: refused by verifyPeerCertificate") { o in
+            o.tls = VRPCTLS(insecureSkipVerify: true, verifyPeerCertificate: { _ in false })
+        }
+    }
+
+    /// With the system's verification on, the check comes after it: it is
+    /// asked about a chain that passed, and never about one that did not.
+    func testVerifyPeerCertificateAfterVerification() async throws {
+        let pki = try TestPKI.get()
+        let (_, address) = try serve()
+        let hostPort = address.dropFirst("tls://".count)
+        let leaf = try pki.der("server.pem")
+        let shown = IntegrationBox<[[[UInt8]]]>([])
+        let c = try client(address) { o in
+            o.tls?.verifyPeerCertificate = { chain in
+                shown.update { $0.append(chain) }
+                return true
+            }
+        }
+        let res = try await c.call("echo", "verified, then checked")
+        XCTAssertEqual(res, "verified, then checked")
+        c.close()
+        let chain = try XCTUnwrap(shown.value.first)
+        XCTAssertEqual(chain.first, leaf)
+        XCTAssertTrue(chain.contains(try pki.der("intermediate.pem")), "the intermediate the server sent is in the chain")
+
+        // Verified, and refused all the same.
+        try await expectFailure(address, contains: "dial tls \(hostPort): tls: failed to verify certificate: refused by verifyPeerCertificate") { o in
+            o.tls?.verifyPeerCertificate = { _ in false }
+        }
+        // Not verified: the check is not asked, and the error is the verification's.
+        let asked = IntegrationBox(0)
+        let other = try pki.der("stranger-ca.pem")
+        let c2 = try client(address) { o in
+            o.tls = VRPCTLS(trustedRoots: [other], verifyPeerCertificate: { _ in
+                asked.update { $0 += 1 }
+                return true
+            })
+        }
+        do {
+            _ = try await c2.call("echo", "x")
+            XCTFail("a server of an authority not trusted was talked to")
+        } catch {
+            XCTAssertTrue("\(error)".contains("tls: failed to verify certificate: "), "\(error)")
+            XCTAssertFalse("\(error)".contains("verifyPeerCertificate"), "\(error)")
+        }
+        c2.close()
+        XCTAssertEqual(asked.value, 0, "a chain that failed verification is not shown to the check")
+    }
+
+    /// A server's check of its clients' certificates, when it requires one.
+    func testVerifyPeerCertificateOnAServer() async throws {
+        let pki = try TestPKI.get()
+        let clientDER = try pki.der("client.pem")
+        let allowed = IntegrationBox(true)
+        let shown = IntegrationBox<[[UInt8]]>([])
+        let logger = IntegrationLogger()
+        let (_, address) = try serve { o in
+            o.tls?.clientAuthentication = .require
+            o.tls?.trustedRoots = [pki.rootDER]
+            o.tls?.verifyPeerCertificate = { chain in
+                shown.update { $0.append(chain.first ?? []) }
+                return allowed.value
+            }
+            o.logger = logger
+        }
+        let c = try client(address) { $0.tls?.identity = pki.client }
+        let res = try await c.call("echo", "a client the server checked")
+        XCTAssertEqual(res, "a client the server checked")
+        c.close()
+        XCTAssertEqual(shown.value, [clientDER])
+
+        allowed.set(false)
+        let before = logger.entries.count
+        let bad = try client(address) { o in
+            o.tls?.identity = pki.client
+            o.dialTimeout = 3
+            o.timeout = 3
+        }
+        do {
+            _ = try await bad.call("echo", "x")
+            XCTFail("a client the server's check refused was served")
+        } catch {}
+        bad.close()
+        try await h.waitFor("the refused handshake logged") {
+            logger.entries.dropFirst(before).contains { $0.level == .error && $0.message.contains("tls handshake") }
+        }
+        XCTAssertEqual(shown.value.count, 2)
     }
 
     func testWebSocketOverTLS() async throws {

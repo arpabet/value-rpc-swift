@@ -428,6 +428,32 @@ enum NetworkTLS {
         return false
     }
 
+    /// The chain of a peer's trust object, DER, its own certificate first.
+    private static func chain(_ trust: sec_trust_t) -> [[UInt8]] {
+        let t = sec_trust_copy_ref(trust).takeRetainedValue()
+        if #available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *) {
+            let certificates = (SecTrustCopyCertificateChain(t) as? [SecCertificate]) ?? []
+            return certificates.map { Array(SecCertificateCopyData($0) as Data) }
+        }
+        return (0..<SecTrustGetCertificateCount(t)).compactMap { i in
+            SecTrustGetCertificateAtIndex(t, i).map { Array(SecCertificateCopyData($0) as Data) }
+        }
+    }
+
+    /// The whole verification of a peer: the system's, unless skipped, and
+    /// then the caller's own check of the chain, when there is one.
+    private static func accept(_ trust: sec_trust_t, _ policy: SecPolicy, _ roots: [SecCertificate], skip: Bool,
+                               check: (@Sendable ([[UInt8]]) -> Bool)?, _ note: TrustNote?) -> Bool {
+        guard skip || verify(trust, policy, roots, note) else {
+            return false
+        }
+        if let check, !check(chain(trust)) {
+            note?.set("refused by verifyPeerCertificate")
+            return false
+        }
+        return true
+    }
+
     /// Why a dial's verification of the server failed, for its error.
     final class TrustNote: @unchecked Sendable {
         private let lock = Lock()
@@ -460,8 +486,9 @@ enum NetworkTLS {
         }
         let roots = try certificates(tls.trustedRoots)
         let skip = tls.insecureSkipVerify
+        let check = tls.verifyPeerCertificate
         sec_protocol_options_set_verify_block(sec, { _, trust, complete in
-            complete(skip || verify(trust, SecPolicyCreateSSL(true, name as CFString), roots, note))
+            complete(accept(trust, SecPolicyCreateSSL(true, name as CFString), roots, skip: skip, check: check, note))
         }, queue)
         return options
     }
@@ -479,8 +506,9 @@ enum NetworkTLS {
             sec_protocol_options_set_peer_authentication_required(sec, true)
             let roots = try certificates(tls.trustedRoots)
             let skip = tls.insecureSkipVerify
+            let check = tls.verifyPeerCertificate
             sec_protocol_options_set_verify_block(sec, { _, trust, complete in
-                complete(skip || verify(trust, SecPolicyCreateSSL(false, nil), roots, nil))
+                complete(accept(trust, SecPolicyCreateSSL(false, nil), roots, skip: skip, check: check, nil))
             }, queue)
         }
         return options
