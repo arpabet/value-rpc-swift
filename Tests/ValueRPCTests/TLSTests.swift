@@ -461,6 +461,105 @@ final class TLSTests: XCTestCase {
         XCTAssertEqual(shown.value.count, 2)
     }
 
+    /// A dial as the client makes it, for what it keeps of the server.
+    private func dial(_ port: UInt16, _ tls: VRPCTLS?, secure: Bool = true) async throws -> ConnectionInfo {
+        let channel = try await NetworkTLS.connect(host: "127.0.0.1", port: port, tls: tls, secure: secure, timeout: 10,
+                                                   keepAlive: 0, transport: secure ? "tls" : "tcp",
+                                                   what: "dial \(secure ? "tls" : "tcp") 127.0.0.1:\(port)")
+        defer { channel.close() }
+        return channel.info
+    }
+
+    /// What a dial keeps of the server's certificates, for the client's own
+    /// `ConnectionInfo`: the chain as the server showed it — its certificate
+    /// and the intermediate that came with it — and not the authority the
+    /// system chained them to, which `verifyPeerCertificate` is shown.
+    func testADialKeepsTheChainTheServerShowed() async throws {
+        let pki = try TestPKI.get()
+        let (_, address) = try serve()
+        let port = UInt16(address.split(separator: ":").last!)!
+        let leaf = try pki.der("server.pem")
+        let intermediate = try pki.der("intermediate.pem")
+
+        let checked = IntegrationBox<[[[UInt8]]]>([])
+        var info = try await dial(port, VRPCTLS(trustedRoots: [pki.rootDER], verifyPeerCertificate: { chain in
+            checked.update { $0.append(chain) }
+            return true
+        }))
+        XCTAssertEqual(info.peerCertificates, [leaf, intermediate])
+        XCTAssertEqual(info.peerCommonName, "127.0.0.1")
+        XCTAssertEqual(checked.value, [[leaf, intermediate, pki.rootDER]], "the check sees the chain the system made")
+
+        // The same without a check of one's own, and without verification:
+        // what was shown is kept whoever accepted it.
+        info = try await dial(port, VRPCTLS(trustedRoots: [pki.rootDER]))
+        XCTAssertEqual(info.peerCertificates, [leaf, intermediate])
+        info = try await dial(port, VRPCTLS(insecureSkipVerify: true))
+        XCTAssertEqual(info.peerCertificates, [leaf, intermediate])
+
+        // A server known by its key shows its one certificate.
+        let (_, bareAddress) = try serve { $0.tls = VRPCTLS(identity: pki.bare) }
+        let barePort = UInt16(bareAddress.split(separator: ":").last!)!
+        let bare = try pki.der("bare.pem")
+        info = try await dial(barePort, VRPCTLS(insecureSkipVerify: true, verifyPeerCertificate: { $0.first == bare }))
+        XCTAssertEqual(info.peerCertificates, [bare])
+        XCTAssertEqual(info.peerCommonName, "vrpc-bare")
+
+        // A server that is refused leaves no connection to ask.
+        do {
+            _ = try await dial(port, VRPCTLS(trustedRoots: [pki.rootDER], verifyPeerCertificate: { _ in false }))
+            XCTFail("a refused server was dialed")
+        } catch {
+            XCTAssertTrue("\(error)".contains("refused by verifyPeerCertificate"), "\(error)")
+        }
+
+        // Without TLS there is no certificate.
+        let plain = h.server()
+        let plainPort = UInt16(try plain.listen("127.0.0.1:0").split(separator: ":").last!)!
+        info = try await dial(plainPort, nil, secure: false)
+        XCTAssertEqual(info.transport, "tcp")
+        XCTAssertTrue(info.peerCertificates.isEmpty)
+    }
+
+    /// Every dial of many has the server's chain, whole: of this server, and
+    /// of a Go server, which sends a TLS 1.3 session ticket with its first
+    /// flight. The system takes the ticket in as the connection becomes
+    /// ready and rebuilds the connection's metadata for it, so a chain read
+    /// from the metadata just then — as it was until 0.2.0 — is read while
+    /// it is freed: on iOS some dials came out without a chain, and one in
+    /// about a thousand ended the process. The chain is kept during the
+    /// handshake instead (`NetworkTLS.clientOptions`). On macOS the old read
+    /// was not seen to fail, so this holds the behaviour more than the bug.
+    func testEveryDialHasTheServersChain() async throws {
+        let pki = try TestPKI.get()
+        let (_, address) = try serve()
+        var servers: [(name: String, port: UInt16, tls: VRPCTLS, rounds: Int)] = [
+            ("Swift", UInt16(address.split(separator: ":").last!)!, VRPCTLS(trustedRoots: [pki.rootDER]), 20),
+        ]
+        if case .success(let go) = GoServer.shared {
+            servers.append(("Go", UInt16(go.tlsAddress.split(separator: ":").last!)!, VRPCTLS(trustedRoots: [go.caDER]), 50))
+        }
+        for server in servers {
+            let first = try await dial(server.port, server.tls).peerCertificates
+            XCTAssertFalse(first.isEmpty, "\(server.name): no chain")
+            var dials = 0
+            for _ in 0..<server.rounds {
+                try await withThrowingTaskGroup(of: [[UInt8]].self) { group in
+                    for _ in 0..<8 {
+                        group.addTask { try await self.dial(server.port, server.tls).peerCertificates }
+                    }
+                    for try await chain in group {
+                        dials += 1
+                        if chain != first {
+                            XCTFail("\(server.name), dial \(dials): \(chain.count) certificate(s), not the \(first.count) of the first dial")
+                        }
+                    }
+                }
+            }
+            XCTAssertEqual(dials, server.rounds * 8)
+        }
+    }
+
     func testWebSocketOverTLS() async throws {
         for codec in [WireCodec.msgpack, .json] {
             let seen = IntegrationBox<ConnectionInfo?>(nil)

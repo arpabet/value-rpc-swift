@@ -286,7 +286,7 @@ final class NWTLSListener: ChannelListener, @unchecked Sendable {
         }
         let info = ConnectionInfo(transport: "tls", localAddress: NetworkTLS.describe(conn.currentPath?.localEndpoint),
                                   remoteAddress: NetworkTLS.describe(conn.endpoint),
-                                  peerCertificates: NetworkTLS.peerCertificates(conn))
+                                  peerCertificates: NetworkTLS.clientCertificates(conn))
         handler(NWChannel(conn, queue: queue, info: info))
     }
 
@@ -468,14 +468,37 @@ enum NetworkTLS {
         }
     }
 
+    /// The certificates the server of a dial showed in its handshake, as they
+    /// came: kept by the verify block, for the connection's `ConnectionInfo`.
+    final class PeerChain: @unchecked Sendable {
+        private let lock = Lock()
+        private var der: [[UInt8]] = []
+
+        func set(_ chain: [[UInt8]]) {
+            lock.withLock { der = chain }
+        }
+
+        var certificates: [[UInt8]] {
+            lock.withLock { der }
+        }
+    }
+
     /// A client's TLS to `host`: Go's verification of the server, against
     /// the system's roots or the given ones, by the server name or the host.
+    /// What the server shows is left in `shown` once it is accepted.
     static func clientOptions(_ tls: VRPCTLS?, host: String, queue: DispatchQueue,
-                              note: TrustNote? = nil) throws -> NWProtocolTLS.Options {
+                              note: TrustNote? = nil, shown: PeerChain? = nil) throws -> NWProtocolTLS.Options {
         let tls = tls ?? VRPCTLS()
         let options = NWProtocolTLS.Options()
         let sec = options.securityProtocolOptions
         sec_protocol_options_set_min_tls_protocol_version(sec, version(tls.minimumVersion))
+        // Every handshake is a whole one. A server shows no certificate for
+        // a resumed session, and the system does not run the verify block
+        // below for one: the caller's check would not be asked, and nothing
+        // would be left in `shown`. With resumption off the system also
+        // keeps no session ticket, and a ticket is what it rebuilds a
+        // connection's metadata for after the handshake (see the block).
+        sec_protocol_options_set_tls_resumption_enabled(sec, false)
         let name = tls.serverName ?? host
         // No SNI for an address (RFC 6066); its certificate is still checked for it.
         if IPv4Address(name) == nil && IPv6Address(name) == nil {
@@ -487,8 +510,25 @@ enum NetworkTLS {
         let roots = try certificates(tls.trustedRoots)
         let skip = tls.insecureSkipVerify
         let check = tls.verifyPeerCertificate
-        sec_protocol_options_set_verify_block(sec, { _, trust, complete in
-            complete(accept(trust, SecPolicyCreateSSL(true, name as CFString), roots, skip: skip, check: check, note))
+        sec_protocol_options_set_verify_block(sec, { metadata, trust, complete in
+            // The server's certificates are read here and nowhere else, before
+            // the block is completed: the handshake waits for it, and nothing
+            // writes the metadata meanwhile. Afterwards the system rebuilds
+            // the metadata on a queue of its own, with no lock a reader could
+            // take: when the handshake ends, and again for each session
+            // ticket it keeps of a TLS 1.3 server, which a Go server sends
+            // with its first flight, so as the connection becomes ready. A
+            // chain read from the connection then is read while it is freed.
+            let sent = shown == nil ? [] : certificates(in: metadata)
+            let accepted = accept(trust, SecPolicyCreateSSL(true, name as CFString), roots, skip: skip, check: check, note)
+            if accepted, let shown {
+                // A system that has not filled the metadata this early (none
+                // was seen: macOS 15 and iOS 26 have) leaves the chain of
+                // the trust, which may end with the authority it was
+                // chained to.
+                shown.set(sent.isEmpty ? chain(trust) : sent)
+            }
+            complete(accepted)
         }, queue)
         return options
     }
@@ -524,7 +564,9 @@ enum NetworkTLS {
         }
         let queue = DispatchQueue(label: secure ? "vrpc.tls.connection" : "vrpc.tcp.connection")
         let note = TrustNote()
-        let parameters = NWParameters(tls: secure ? try clientOptions(tls, host: host, queue: queue, note: note) : nil,
+        let shown = PeerChain()
+        let parameters = NWParameters(tls: secure ? try clientOptions(tls, host: host, queue: queue, note: note,
+                                                                      shown: shown) : nil,
                                       tcp: tcpOptions(keepAlive))
         let conn = NWConnection(host: NWEndpoint.Host(host), port: p, using: parameters)
         let outcome = DialOutcome(conn)
@@ -559,9 +601,11 @@ enum NetworkTLS {
             outcome.settle(CancellationError())
         }
         conn.stateUpdateHandler = nil
+        // The server's certificates as the verify block kept them: the
+        // connection's metadata is not read here (see `clientOptions`).
         let info = ConnectionInfo(transport: transport, localAddress: describe(conn.currentPath?.localEndpoint),
                                   remoteAddress: describe(conn.currentPath?.remoteEndpoint ?? conn.endpoint),
-                                  peerCertificates: peerCertificates(conn))
+                                  peerCertificates: shown.certificates)
         return NWChannel(conn, queue: queue, info: info)
     }
 
@@ -633,17 +677,30 @@ enum NetworkTLS {
         }
     }
 
-    /// The verified chain the peer showed, DER, its own first.
-    static func peerCertificates(_ conn: NWConnection) -> [[UInt8]] {
-        guard let metadata = conn.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else {
-            return []
-        }
+    /// The chain a peer showed, DER, its own first, as a handshake's
+    /// `metadata` holds it. The system reads the metadata without a lock and
+    /// rebuilds it without one, so this is for a moment at which the system
+    /// is not writing it: the verify block, which the handshake waits for.
+    static func certificates(in metadata: sec_protocol_metadata_t) -> [[UInt8]] {
         let chain = Chain()
-        _ = sec_protocol_metadata_access_peer_certificate_chain(metadata.securityProtocolMetadata) { certificate in
+        _ = sec_protocol_metadata_access_peer_certificate_chain(metadata) { certificate in
             let c = sec_certificate_copy_ref(certificate).takeRetainedValue()
             chain.append(Array(SecCertificateCopyData(c) as Data))
         }
         return chain.all
+    }
+
+    /// The verified chain a client showed, DER, its own first: a server's
+    /// read of a connection it accepted, once it is ready. Not for a
+    /// connection that was dialed, whose metadata the system rebuilds after
+    /// the handshake, for the server's session tickets (`clientOptions`); a
+    /// server is sent none, and its handshake's last write of the metadata
+    /// comes before the connection is ready.
+    static func clientCertificates(_ conn: NWConnection) -> [[UInt8]] {
+        guard let metadata = conn.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else {
+            return []
+        }
+        return certificates(in: metadata.securityProtocolMetadata)
     }
 
     private final class Chain: @unchecked Sendable {

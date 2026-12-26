@@ -44,6 +44,28 @@ otherwise than Go.
   (`[fe80::1%en0]:52592`), and no IPv6 address has the dotted tail that
   `inet_ntop(3)` gives `::a.b.c.d`. The dual-stack socket takes IPv4
   whatever the system's default, with `IPV6_V6ONLY` off as Go sets it.
+- **A TLS dial could end the process on iOS.** In every version up to 0.2.0
+  the client read the server's certificates from the connection's metadata
+  once the connection was ready, for `ConnectionInfo.peerCertificates`.
+  Network.framework rebuilds that metadata on a queue of its own, with no
+  lock, each time a TLS 1.3 server sends a session ticket, and a Go server
+  sends one with the first flight of its handshake: the dial walked the
+  chain while it was freed. In an iOS simulator, against a Go server on the
+  same machine, each of three runs crashed within its first two thousand
+  dials (`EXC_BREAKPOINT` under
+  `sec_protocol_metadata_access_peer_certificate_chain`; the crash that gave
+  it away, in an app's test run, was an `EXC_BAD_ACCESS` at the same place),
+  and about three dials in a hundred came out with no certificates. On macOS
+  neither was seen, and a device was not tried. The client now keeps the
+  chain during the handshake, in the verify block, which the handshake waits
+  for, and does not read the connection's metadata afterwards.
+  `ConnectionInfo.peerCertificates` holds what it held, the chain as the
+  server showed it. A client also no longer resumes TLS sessions: every dial
+  is a whole handshake, so the server shows its certificate and
+  `verifyPeerCertificate` is asked every time, and the system keeps no
+  ticket to rebuild the metadata for. A server's read of a client's
+  certificate is as it was: a server is sent no ticket, and that read was
+  not seen to fail.
 
 ### Changed
 
@@ -59,6 +81,13 @@ otherwise than Go.
   as a CI container's can be (it belongs to another user), and the interop
   suites then skip. The programs are deleted when the test run exits; they
   used to pile up in the temporary directory.
+- `TLSTests` holds what a dial keeps of the server's certificates
+  (`testADialKeepsTheChainTheServerShowed`) and that each of many dials at
+  once has them, to this server and to Go's
+  (`testEveryDialHasTheServersChain`). They run on macOS, where the fault
+  above does not show: they keep the behaviour, and the crash itself was
+  reproduced, and its fix checked, with the client's dial run in an iOS
+  simulator.
 
 ## 0.1.0 - 2026-12-04
 
